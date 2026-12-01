@@ -30,7 +30,7 @@ class DnapaymentsAnalytics
             'integrationType' => (string)Configuration::get('DNA_PAYMENT_INTEGRATION_TYPE'),
             'terminalId' => $configStore->terminal_id,
             'phpVersion' => phpversion(),
-            'domainName' => !empty($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : Tools::getShopDomain(false),
+            'domainName' => Tools::getShopDomainSsl(false),
             'pluginVersion' => DNA_VERSION,
             'cmsPlatformName' => 'PrestaShop',
             'cmsPlatformVersion' => _PS_VERSION_,
@@ -41,7 +41,7 @@ class DnapaymentsAnalytics
     {
         try {
             $configStore = $this->helper->configStore;
-            if (empty($configStore->client_id) || empty($configStore->client_secret) || empty($configStore->terminal_id)) {
+            if (empty($configStore->client_id) || empty($configStore->client_secret)) {
                 return;
             }
 
@@ -52,20 +52,7 @@ class DnapaymentsAnalytics
                 return;
             }
 
-            // SDK 1.x has no client-token call, so a token is requested the same way as for a payment
-            $auth = \DNAPayments\DNAPayments::auth(array(
-                'client_id' => $configStore->client_id,
-                'client_secret' => $configStore->client_secret,
-                'terminal' => $configStore->terminal_id,
-                'invoiceId' => '',
-                'amount' => 1,
-                'currency' => 'GBP',
-            ));
-            if (empty($auth['access_token'])) {
-                throw new Exception('DNA auth token is empty');
-            }
-
-            $this->post($auth['access_token'], $data, $configStore->is_test);
+            $this->post($this->helper->getApiToken(), $data, $configStore->is_test);
 
             Configuration::updateGlobalValue(self::HASH_CONFIG_KEY, $hash);
         } catch (Exception $e) {
