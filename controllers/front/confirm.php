@@ -31,6 +31,10 @@ class DnapaymentsConfirmModuleFrontController extends ModuleFrontController
 
             $order = $helper->createOrder($input, $statusId);
 
+            // After the order is processed, so telemetry can never delay or break it.
+            // sendAnalytics() catches all of its own errors.
+            (new DnapaymentsAnalytics($helper))->sendAnalytics();
+
             die(json_encode([
                 'orderId' => $order ? (int)$order->id : null,
             ]));

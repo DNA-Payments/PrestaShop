@@ -63,7 +63,7 @@ class DnapaymentsAccountCard extends ObjectModel {
 
         $query->select('*')
             ->from($this->def['table'])
-            ->where('accountId = "' . $accountId . '" AND cardTokenId = "' . $cardTokenId . '"')
+            ->where('accountId = "' . pSQL((string) $accountId) . '" AND cardTokenId = "' . pSQL((string) $cardTokenId) . '"')
             ->orderBy('id');
 
         $result = Db::getInstance()->getRow($query->build());
@@ -84,7 +84,7 @@ class DnapaymentsAccountCard extends ObjectModel {
 
         $query->select('*')
             ->from('dnapayments_account_cards')
-            ->where('accountId = "' . $accountId . '"')
+            ->where('accountId = "' . pSQL((string) $accountId) . '"')
             ->orderBy('id');
 
         $result = Db::getInstance()->ExecuteS($query->build());
