@@ -2,6 +2,12 @@
 
 class DnapaymentsHelper {
 
+    const OAUTH_URL_PROD = 'https://oauth.dnapayments.com/oauth2/token';
+    const OAUTH_URL_TEST = 'https://test-oauth.dnapayments.com/oauth2/token';
+    const API_URL_PROD = 'https://api.dnapayments.com';
+    const API_URL_TEST = 'https://test-api.dnapayments.com';
+    const HTTP_TIMEOUT = 10;
+
     /** @var DnapaymentsHelper */
     protected static $instance;
 
@@ -42,7 +48,7 @@ class DnapaymentsHelper {
 
     public function validateAndGetStatus($input) {
 
-        if (!$input['invoiceId']) throw new Error('Can not find order');
+        if (!is_array($input) || empty($input['invoiceId'])) throw new Error('Can not find order');
         
         if (!\DNAPayments\DNAPayments::isValidSignature($input, $this->configStore->client_secret)) {
             throw new Error('Order data is not valid');
@@ -52,7 +58,7 @@ class DnapaymentsHelper {
             return Configuration::get('PS_OS_ERROR');
         }
 
-        if (!isset($input['id']) || !is_scalar($input['id'])) {
+        if (!isset($input['id']) || !is_scalar($input['id']) || (string) $input['id'] === '') {
             throw new Error('Transaction id is not valid');
         }
 
@@ -62,20 +68,114 @@ class DnapaymentsHelper {
             throw new Error('Can not find payment transaction');
         }
 
-        $order = $transaction->id_order ? new Order($transaction->id_order) : new Cart($transaction->id_cart);
-        if (!Validate::isLoadedObject($order)) {
-            throw new Error('Can not find order or cart');
-        }
-        $currency = new Currency($order->id_currency);
-        $amount = $transaction->id_order ? $order->total_paid_tax_incl : $order->getOrderTotal();
-        if (!isset($input['amount'], $input['currency']) || !is_numeric($input['amount'])
-            || !is_finite((float) $input['amount'])
-            || round((float) $input['amount'], 2) !== round((float) $amount, 2)
-            || $input['currency'] !== $currency->iso_code) {
-            throw new Error('Payment amount or currency does not match the order');
+        // Compare with the amount/currency stored when the payment was started
+        // (i.e. exactly what was sent to DNA), in minor units of the currency.
+        if (!isset($input['amount'], $input['currency'])
+            || !$this->matchesTransaction($input['amount'], $input['currency'], $transaction)) {
+            throw new Error('Payment amount or currency does not match the order (invoiceId ' . $input['invoiceId'] . ')');
         }
 
-        return $input['settled'] ? Configuration::get('PS_OS_PAYMENT') : Configuration::get('DNA_OS_WAITING_CAPTURE');
+        // "settled" is not covered by the callback signature, so the payment state
+        // is taken from the DNA API instead of the callback.
+        $dnaTransaction = $this->getTransaction((string) $input['id']);
+        if (!isset($dnaTransaction['invoiceId'], $dnaTransaction['transactionState'], $dnaTransaction['amount'], $dnaTransaction['currency'])
+            || (string) $dnaTransaction['invoiceId'] !== (string) $input['invoiceId']
+            || !$this->matchesTransaction($dnaTransaction['amount'], $dnaTransaction['currency'], $transaction)) {
+            throw new Error('DNA transaction does not match the order (invoiceId ' . $input['invoiceId'] . ')');
+        }
+
+        switch ($dnaTransaction['transactionState']) {
+            case 'CHARGE':
+                return Configuration::get('PS_OS_PAYMENT');
+            case 'AUTH':
+                return Configuration::get('DNA_OS_WAITING_CAPTURE');
+            default:
+                // CANCEL, REFUND, CREDITED, VERIFIED, ... must not create or change an order
+                throw new Error('Unexpected DNA transaction state ' . $dnaTransaction['transactionState']
+                    . ' (invoiceId ' . $input['invoiceId'] . ')');
+        }
+    }
+
+    private function matchesTransaction($amount, $currency, $transaction)
+    {
+        if (!is_numeric($amount) || !is_scalar($currency)
+            || strtoupper((string) $currency) !== strtoupper((string) $transaction->currency)) {
+            return false;
+        }
+
+        $idCurrency = (int) Currency::getIdByIsoCode((string) $transaction->currency);
+        $precision = $idCurrency ? (int) (new Currency($idCurrency))->precision : 2;
+        $factor = pow(10, $precision);
+
+        return (int) round((float) $amount * $factor) === (int) round((float) $transaction->amount * $factor);
+    }
+
+    /**
+     * Access token for the DNA web API (transaction lookup, telemetry).
+     */
+    public function getApiToken()
+    {
+        $response = Requests::post(
+            $this->configStore->is_test ? self::OAUTH_URL_TEST : self::OAUTH_URL_PROD,
+            array(),
+            array(
+                'grant_type' => 'client_credentials',
+                'scope' => 'webapi',
+                'client_id' => $this->configStore->client_id,
+                'client_secret' => $this->configStore->client_secret,
+            ),
+            array('timeout' => self::HTTP_TIMEOUT, 'connect_timeout' => self::HTTP_TIMEOUT)
+        );
+
+        $body = json_decode($response->body, true);
+        if ($response->status_code < 200 || $response->status_code >= 300
+            || empty($body['access_token']) || !is_string($body['access_token'])) {
+            throw new Exception('Could not get DNA access token [' . $response->status_code . ']');
+        }
+
+        return $body['access_token'];
+    }
+
+    /**
+     * Loads a transaction from the DNA API.
+     */
+    public function getTransaction($transactionId)
+    {
+        $url = ($this->configStore->is_test ? self::API_URL_TEST : self::API_URL_PROD)
+            . '/transaction/' . rawurlencode($transactionId) . '/search';
+        $response = Requests::get(
+            $url,
+            array(
+                'Accept' => 'application/json',
+                'Authorization' => 'Bearer ' . $this->getApiToken(),
+            ),
+            array('timeout' => self::HTTP_TIMEOUT, 'connect_timeout' => self::HTTP_TIMEOUT)
+        );
+
+        $body = json_decode($response->body, true);
+        if ($response->status_code < 200 || $response->status_code >= 300 || !is_array($body)) {
+            throw new Exception('Could not load DNA transaction [' . $response->status_code . ']');
+        }
+
+        return $body;
+    }
+
+    /**
+     * A repeated or late callback must not move an order out of a final state
+     * (paid, refunded, cancelled) or re-apply the state it already has.
+     */
+    private function shouldUpdateOrderState($order, $status_id)
+    {
+        $current = (int) $order->getCurrentState();
+        if ($current === (int) $status_id) {
+            return false;
+        }
+
+        return !in_array($current, array(
+            (int) Configuration::get('PS_OS_PAYMENT'),
+            (int) Configuration::get('PS_OS_REFUND'),
+            (int) Configuration::get('PS_OS_CANCELED'),
+        ), true);
     }
 
     public function isValidStatusPayPalStatus($transaction) {
@@ -146,6 +246,10 @@ class DnapaymentsHelper {
 
             if (!$this->configStore::isDNAPaymentOrder($order)) {
                 throw new Error($order_id . ' is not DNA Payments order');
+            }
+
+            if (!$this->shouldUpdateOrderState($order, $status_id)) {
+                return $order;
             }
 
             $order->setCurrentState($status_id);

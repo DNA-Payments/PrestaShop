@@ -48,7 +48,7 @@ var count = 5;
 function check() {
     count--;
     $.ajax({
-        url : `{$check_url}?id_cart={$id_cart}&status={$status}`,
+        url : '{$check_url|escape:'javascript':'UTF-8' nofilter}',
         type : 'GET',
         cache : false,
         success : function (result) {
