@@ -30,7 +30,7 @@ class DnapaymentsAnalytics
             'integrationType' => (string)Configuration::get('DNA_PAYMENT_INTEGRATION_TYPE'),
             'terminalId' => $configStore->terminal_id,
             'phpVersion' => phpversion(),
-            'domainName' => !empty($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : Tools::getShopDomain(false),
+            'domainName' => Tools::getShopDomainSsl(false),
             'pluginVersion' => DNA_VERSION,
             'cmsPlatformName' => 'PrestaShop',
             'cmsPlatformVersion' => _PS_VERSION_,
@@ -52,12 +52,7 @@ class DnapaymentsAnalytics
                 return;
             }
 
-            $auth = $this->helper->dnaPayment->get_client_token($configStore->client_id, $configStore->client_secret);
-            if (empty($auth['access_token'])) {
-                throw new Exception('DNA auth token is empty');
-            }
-
-            $this->post($auth['access_token'], $data, $configStore->is_test);
+            $this->post($this->helper->getApiToken(), $data, $configStore->is_test);
 
             Configuration::updateGlobalValue(self::HASH_CONFIG_KEY, $hash);
         } catch (Throwable $e) {
@@ -67,7 +62,7 @@ class DnapaymentsAnalytics
 
     private function post($accessToken, array $data, $isTest)
     {
-        $client = new \GuzzleHttp\Client(['timeout' => self::REQUEST_TIMEOUT]);
+        $client = new \GuzzleHttp\Client(['timeout' => self::REQUEST_TIMEOUT, 'connect_timeout' => self::REQUEST_TIMEOUT]);
 
         $response = $client->request('POST', $isTest ? self::TELEMETRY_API_URL_TEST : self::TELEMETRY_API_URL_PROD, [
             'headers' => [

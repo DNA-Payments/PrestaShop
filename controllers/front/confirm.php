@@ -9,8 +9,6 @@ class DnapaymentsConfirmModuleFrontController extends ModuleFrontController
 
         header('Content-Type: application/json');
 
-        (new DnapaymentsAnalytics($this->module->helper))->sendAnalytics();
-
         try {
             $helper = $this->module->helper;
             $input = json_decode(file_get_contents('php://input'), true);
@@ -32,6 +30,10 @@ class DnapaymentsConfirmModuleFrontController extends ModuleFrontController
             }
 
             $order = $helper->createOrder($input, $statusId);
+
+            // After the order is processed, so telemetry can never delay or break it.
+            // sendAnalytics() catches all of its own errors.
+            (new DnapaymentsAnalytics($helper))->sendAnalytics();
 
             die(json_encode([
                 'orderId' => $order ? (int)$order->id : null,

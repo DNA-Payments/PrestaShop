@@ -2,6 +2,12 @@
 
 class DnapaymentsHelper {
 
+    const OAUTH_URL_PROD = 'https://oauth.dnapayments.com/oauth2/token';
+    const OAUTH_URL_TEST = 'https://test-oauth.dnapayments.com/oauth2/token';
+    const API_URL_PROD = 'https://api.dnapayments.com';
+    const API_URL_TEST = 'https://test-api.dnapayments.com';
+    const HTTP_TIMEOUT = 10;
+
     /** @var DnapaymentsHelper */
     protected static $instance;
 
@@ -85,7 +91,94 @@ class DnapaymentsHelper {
             ));
         }
 
-        return $input['settled'] ? Configuration::get('PS_OS_PAYMENT') : Configuration::get('DNA_OS_WAITING_CAPTURE');
+        // "settled" is not covered by the callback signature, so the payment state
+        // is taken from the DNA API instead of the callback.
+        $dnaTransaction = $this->getTransaction((string) $input['id']);
+        if (!isset($dnaTransaction['invoiceId'], $dnaTransaction['transactionState'], $dnaTransaction['amount'], $dnaTransaction['currency'])
+            || (string) $dnaTransaction['invoiceId'] !== (string) $input['invoiceId']
+            || !is_numeric($dnaTransaction['amount'])
+            || (int) round((float) $dnaTransaction['amount'] * $factor) !== (int) round((float) $transaction->amount * $factor)
+            || strtoupper((string) $dnaTransaction['currency']) !== strtoupper((string) $transaction->currency)) {
+            throw new Error('DNA transaction does not match the order (invoiceId ' . $input['invoiceId'] . ')');
+        }
+
+        switch ($dnaTransaction['transactionState']) {
+            case 'CHARGE':
+                return Configuration::get('PS_OS_PAYMENT');
+            case 'AUTH':
+                return Configuration::get('DNA_OS_WAITING_CAPTURE');
+            default:
+                // CANCEL, REFUND, CREDITED, VERIFIED, ... must not create or change an order
+                throw new Error('Unexpected DNA transaction state ' . $dnaTransaction['transactionState']
+                    . ' (invoiceId ' . $input['invoiceId'] . ')');
+        }
+    }
+
+    /**
+     * Access token for the DNA web API (transaction lookup, telemetry).
+     */
+    public function getApiToken()
+    {
+        $client = new \GuzzleHttp\Client(['timeout' => self::HTTP_TIMEOUT, 'connect_timeout' => self::HTTP_TIMEOUT]);
+        $response = $client->request('POST', $this->configStore->is_test ? self::OAUTH_URL_TEST : self::OAUTH_URL_PROD, [
+            'form_params' => [
+                'grant_type' => 'client_credentials',
+                'scope' => 'webapi',
+                'client_id' => $this->configStore->client_id,
+                'client_secret' => $this->configStore->client_secret,
+            ],
+            'http_errors' => false,
+        ]);
+
+        $body = json_decode((string) $response->getBody(), true);
+        if ($response->getStatusCode() < 200 || $response->getStatusCode() >= 300
+            || empty($body['access_token']) || !is_string($body['access_token'])) {
+            throw new Exception('Could not get DNA access token [' . $response->getStatusCode() . ']');
+        }
+
+        return $body['access_token'];
+    }
+
+    /**
+     * Loads a transaction from the DNA API.
+     */
+    public function getTransaction($transactionId)
+    {
+        $client = new \GuzzleHttp\Client(['timeout' => self::HTTP_TIMEOUT, 'connect_timeout' => self::HTTP_TIMEOUT]);
+        $url = ($this->configStore->is_test ? self::API_URL_TEST : self::API_URL_PROD)
+            . '/transaction/' . rawurlencode($transactionId) . '/search';
+        $response = $client->request('GET', $url, [
+            'headers' => [
+                'Accept' => 'application/json',
+                'Authorization' => 'Bearer ' . $this->getApiToken(),
+            ],
+            'http_errors' => false,
+        ]);
+
+        $body = json_decode((string) $response->getBody(), true);
+        if ($response->getStatusCode() < 200 || $response->getStatusCode() >= 300 || !is_array($body)) {
+            throw new Exception('Could not load DNA transaction [' . $response->getStatusCode() . ']');
+        }
+
+        return $body;
+    }
+
+    /**
+     * A repeated or late callback must not move an order out of a final state
+     * (paid, refunded, cancelled) or re-apply the state it already has.
+     */
+    private function shouldUpdateOrderState($order, $status_id)
+    {
+        $current = (int) $order->getCurrentState();
+        if ($current === (int) $status_id) {
+            return false;
+        }
+
+        return !in_array($current, [
+            (int) Configuration::get('PS_OS_PAYMENT'),
+            (int) Configuration::get('PS_OS_REFUND'),
+            (int) Configuration::get('PS_OS_CANCELED'),
+        ], true);
     }
 
     public function isValidStatusPayPalStatus($transaction) {
@@ -162,6 +255,10 @@ class DnapaymentsHelper {
                 throw new Error($order_id . ' is not DNA Payments order');
             }
 
+            if (!$this->shouldUpdateOrderState($order, $status_id)) {
+                return $order;
+            }
+
             $order->setCurrentState($status_id);
         } else {
             /** Check if cart is valid */
@@ -178,6 +275,10 @@ class DnapaymentsHelper {
 
                 if (!Validate::isLoadedObject($order)) {
                     throw new Error('Order is not loaded. Order id: ' . $order_id);
+                }
+
+                if (!$this->shouldUpdateOrderState($order, $status_id)) {
+                    return $order;
                 }
 
                 $order->setCurrentState($status_id);
